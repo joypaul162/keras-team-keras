@@ -9,12 +9,14 @@ from absl.testing import parameterized
 from keras.src import backend
 from keras.src import layers
 from keras.src import losses
+from keras.src import models
 from keras.src import testing
 from keras.src import tree
 from keras.src.layers.core.input_layer import Input
 from keras.src.models.functional import Functional
 from keras.src.models.model import Model
 from keras.src.models.model import model_from_json
+from keras.src.quantizers.gptqconfig import GPTQConfig
 
 
 def _get_model():
@@ -1237,3 +1239,141 @@ class ModelTest(testing.TestCase):
                 ),
             ):
                 model.export(temp_filepath, format="tf_saved_model")
+
+
+# Helper function to generate dummy data for quick testing.
+def dummy_dataset_generator(nsamples, seqlen, vocab_size=1000):
+    """A generator that yields random numpy arrays for fast,
+    self-contained tests."""
+    for _ in range(nsamples):
+        yield np.random.randint(0, vocab_size, size=(1, seqlen))
+
+
+# Helper function to build a simple transformer model that uses standard
+# Keras `Dense` layers for its attention projections.
+def _get_model_with_dense_attention():
+    """Builds a simple transformer model using Dense for attention."""
+    vocab_size = 1000
+    embed_dim = 32
+    num_heads = 4
+    ff_dim = 32
+
+    class SimpleTransformerBlock(layers.Layer):
+        def __init__(self, embed_dim, num_heads, ff_dim, **kwargs):
+            super().__init__(**kwargs)
+            # The standard MultiHeadAttention layer uses Dense layers
+            # for its projections.
+            self.att = layers.MultiHeadAttention(
+                num_heads=num_heads, key_dim=embed_dim
+            )
+            self.ffn = models.Sequential(
+                [
+                    layers.Dense(ff_dim, activation="relu"),
+                    layers.Dense(embed_dim),
+                ]
+            )
+            self.layernorm1 = layers.LayerNormalization(epsilon=1e-6)
+            self.layernorm2 = layers.LayerNormalization(epsilon=1e-6)
+
+        def call(self, inputs):
+            attention_output = self.att(inputs, inputs)
+            out1 = self.layernorm1(inputs + attention_output)
+            ffn_output = self.ffn(out1)
+            return self.layernorm2(out1 + ffn_output)
+
+    inputs = layers.Input(shape=(None,), dtype="int32")
+    embedding_layer = layers.Embedding(vocab_size, embed_dim)
+    x = embedding_layer(inputs)
+    transformer_block = SimpleTransformerBlock(embed_dim, num_heads, ff_dim)
+    x = transformer_block(x)
+    outputs = layers.Dense(vocab_size)(x)
+    model = models.Model(inputs=inputs, outputs=outputs)
+    return model
+
+
+@pytest.mark.requires_trainable_backend
+class ModelQuantizationTest(testing.TestCase):
+    def _run_gptq_test_on_dataset(self, dataset):
+        """Helper function to run a full GPTQ quantization
+        test on a given dataset."""
+
+        model = _get_model_with_dense_attention()
+
+        # 1. Common setup
+        NUM_SAMPLES = 16
+        SEQUENCE_LENGTH = 128
+        VOCAB_SIZE = 1000
+        W_BITS = 4
+        GROUP_SIZE = 32
+
+        mock_tokenizer = lambda text: np.array(
+            [ord(c) % VOCAB_SIZE for c in text]
+        )
+        mock_tokenizer.tokenize = mock_tokenizer
+
+        # 2. Find target layer and get original weights
+        target_layer = model.layers[2].ffn.layers[0]
+
+        self.assertIsNotNone(
+            target_layer,
+            "Test setup failed: No Dense layer was found inside "
+            "an 'ffn' block.",
+        )
+        original_weights = np.copy(target_layer.kernel.numpy())
+
+        # 3. Configure and run quantization
+        gptq_config = GPTQConfig(
+            dataset=dataset,
+            tokenizer=mock_tokenizer,
+            wbits=W_BITS,
+            nsamples=NUM_SAMPLES,
+            seqlen=SEQUENCE_LENGTH,
+            groupsize=GROUP_SIZE,
+        )
+        model.quantize("gptq", quant_config=gptq_config)
+
+        #  4. Assertions and verification
+        quantized_weights = target_layer.kernel.numpy()
+
+        # Assert that the weights have been changed
+        self.assertFalse(
+            np.allclose(original_weights, quantized_weights),
+            "Weights were not changed by the GPTQ process for "
+            "dataset: {dataset}",
+        )
+
+        # Verify the quantized model can still make a prediction
+        dummy_input = np.random.randint(
+            0, VOCAB_SIZE, size=(1, SEQUENCE_LENGTH)
+        )
+        _ = model.predict(dummy_input)
+
+    def test_quantize_gptq_on_different_datasets(self):
+        """Tests GPTQ with various dataset types (string list, generator)."""
+
+        # Define the datasets to be tested
+        long_text = """auto-gptq is an easy-to-use model quantization library
+        with user-friendly apis, based on GPTQ algorithm. The goal is to
+        quantize pre-trained models to 4-bit or even 3-bit precision with
+        minimal performance degradation.
+        This allows for running larger models on less powerful hardware,
+        reducing memory footprint and increasing inference speed.
+        The process involves calibrating the model on a small dataset
+        to determine the quantization parameters.
+        This technique is particularly useful for deploying large language
+        models in resource-constrained environments where every bit of memory
+        and every millisecond of latency counts."""
+
+        datasets_to_test = {
+            "string_dataset": [long_text],
+            "generator_dataset": dummy_dataset_generator(
+                nsamples=16, seqlen=128, vocab_size=1000
+            ),
+        }
+
+        # Loop through the datasets and run each as a sub-test
+        for dataset_name, dataset in datasets_to_test.items():
+            # 'with self.subTest(...)' ensures that failures are reported
+            # for each specific dataset without stopping the whole test.
+            with self.subTest(dataset_type=dataset_name):
+                self._run_gptq_test_on_dataset(dataset)
