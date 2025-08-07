@@ -43,6 +43,49 @@ def _cholesky(x):
         raise ValueError(f"Cholesky decomposition failed: {e}")
 
 
+class CholeskyInverse(Operation):
+    def call(self, x):
+        return _cholesky_inverse(x)
+
+    def compute_output_spec(self, x):
+        _assert_2d(x)
+        _assert_square(x)
+        return KerasTensor(x.shape, x.dtype)
+
+
+@keras_export(["keras.ops.cholesky_inverse", "keras.ops.linalg.cholesky_inverse"])
+def cholesky_inverse(x):
+    """Computes the inverse of a symmetric positive-definite matrix using the
+    Cholesky decomposition.
+
+    This function is more efficient and numerically stable than `keras.ops.inv`
+    for symmetric positive-definite matrices.
+
+    Args:
+        x: Input tensor of shape `(..., M, M)`. The matrix must be symmetric and
+            positive-definite.
+
+    Returns:
+        A tensor of shape `(..., M, M)` representing the inverse of `x`.
+
+    Raises:
+        ValueError: If `x` is not a symmetric positive-definite matrix.
+    """
+    if any_symbolic_tensors((x,)):
+        return CholeskyInverse().symbolic_call(x)
+    return _cholesky_inverse(x)
+
+
+def _cholesky_inverse(x):
+    x = backend.convert_to_tensor(x)
+    _assert_2d(x)
+    _assert_square(x)
+    try:
+        return backend.linalg.cholesky_inverse(x)
+    except Exception as e:
+        raise ValueError(f"Cholesky inverse failed: {e}")
+
+
 class Det(Operation):
     def call(self, x):
         return _det(x)
